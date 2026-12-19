@@ -158,7 +158,7 @@ class EditStockIn extends Page implements HasForms, HasTable
             'product_id' => $record->id,
             'name' => $record->name,
             'qty' => $qty,
-            'price' => $existing ? (float) $existing['purchase_price'] : (float) $record->purchase_price,
+            'price' => $existing ? (float) $existing['price'] : (float) $record->purchase_price,
         ];
     }
 
@@ -236,18 +236,19 @@ class EditStockIn extends Page implements HasForms, HasTable
 
         try {
             $movement = DB::transaction(function () use ($data, $items, $locationId) {
-                // Restore old stock (subtract qty and recompute WAC from remaining movements)
+                $touchedStockIds = [];
+
+                // Restore old stock (subtract this entry's qty and recompute WAC from remaining movements)
                 foreach ($this->entry->items as $oldItem) {
                     $stock = Stock::where('product_id', $oldItem->product_id)
                         ->where('location_id', $this->entry->location_id)
                         ->lockForUpdate()
                         ->first();
                     if ($stock) {
+                        $touchedStockIds[] = $stock->id;
                         $remainingQty = $stock->qty - $oldItem->qty;
-                        if ($remainingQty <= 0) {
-                            $stock->qty = 0;
-                            $stock->purchase_price = null;
-                        } else {
+
+                        if ($remainingQty > 0) {
                             // Recompute WAC from stock_movements excluding this entry's movements
                             $remainingValue = DB::table('stock_movements')
                                 ->where('product_id', $oldItem->product_id)
@@ -261,8 +262,15 @@ class EditStockIn extends Page implements HasForms, HasTable
                             if ($remainingValue && $remainingValue->total_qty > 0) {
                                 $stock->purchase_price = round($remainingValue->total_value / $remainingValue->total_qty, 2);
                             }
-                            $stock->qty = $remainingQty;
+                        } else {
+                            $stock->purchase_price = null;
                         }
+
+                        // Keep the exact remainder (it can be negative mid-transaction when
+                        // transfers or sales already consumed this entry's stock). The qty is
+                        // re-added below for products still on the entry, and touched rows
+                        // are clamped to zero at the end of the transaction.
+                        $stock->qty = $remainingQty;
                         $stock->save();
                     }
                 }
@@ -301,7 +309,7 @@ class EditStockIn extends Page implements HasForms, HasTable
                         // Weighted average cost: (oldQty × oldStockWAC + newQty × newPrice) / (oldQty + newQty)
                         // Always use stock->purchase_price (the running WAC), NOT product->purchase_price
                         $oldStockPrice = (float) ($stock->purchase_price > 0 ? $stock->purchase_price : $newPrice);
-                        $oldStockQty = (int) $stock->qty;
+                        $oldStockQty = max(0, (int) $stock->qty);
                         $newTotalQty = $oldStockQty + $newQty;
                         $wac = $newTotalQty > 0
                             ? (($oldStockQty * $oldStockPrice) + ($newQty * $newPrice)) / $newTotalQty
@@ -342,15 +350,33 @@ class EditStockIn extends Page implements HasForms, HasTable
                     ]);
                 }
 
-                return StockMovement::create([
-                    'product_id' => $items[0]['product_id'],
-                    'location_id' => $locationId,
-                    'type' => 'in',
-                    'quantity' => collect($items)->sum('qty'),
-                    'notes' => $data['notes'] ?? null,
-                    'related_type' => StockEntry::class,
-                    'related_id' => $this->entry->id,
-                ]);
+                // Never leave touched stock rows negative (e.g. when the entry's product
+                // was removed or its qty reduced below what already left the location)
+                foreach (Stock::whereIn('id', $touchedStockIds)->lockForUpdate()->get() as $touchedStock) {
+                    if ($touchedStock->qty < 0) {
+                        $touchedStock->qty = 0;
+                        $touchedStock->save();
+                    }
+                }
+
+                // Recreate one movement per item so every product keeps its stock-in history
+                $firstMovement = null;
+                foreach ($items as $item) {
+                    $movement = StockMovement::create([
+                        'product_id' => $item['product_id'],
+                        'location_id' => $locationId,
+                        'type' => 'in',
+                        'quantity' => (int) $item['qty'],
+                        'unit_price' => (float) $item['price'],
+                        'notes' => $data['notes'] ?? null,
+                        'related_type' => StockEntry::class,
+                        'related_id' => $this->entry->id,
+                    ]);
+
+                    $firstMovement ??= $movement;
+                }
+
+                return $firstMovement;
             });
         } catch (Throwable $e) {
             report($e);
